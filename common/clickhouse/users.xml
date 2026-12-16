@@ -6,8 +6,15 @@
     <profiles>
         <!-- Default settings. -->
         <default>
-            <!-- Maximum memory usage for processing single query, in bytes. -->
-            <max_memory_usage>10000000000</max_memory_usage>
+            <!-- Default per-query budget. Some SigNoz SQL overrides this setting. -->
+            <max_memory_usage>1073741824</max_memory_usage>
+            <!-- Shared budget for queries and inserts made by this user. -->
+            <max_memory_usage_for_user>2147483648</max_memory_usage_for_user>
+            <max_threads>2</max_threads>
+            <max_insert_threads>1</max_insert_threads>
+            <!-- Spill large aggregations and sorts to the data disk. -->
+            <max_bytes_before_external_group_by>268435456</max_bytes_before_external_group_by>
+            <max_bytes_before_external_sort>268435456</max_bytes_before_external_sort>
 
             <!-- How to choose between replicas during distributed query processing.
                  random - choose random replica from set of replicas with minimum number of errors

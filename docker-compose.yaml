@@ -1,4 +1,3 @@
-version: "3"
 x-common: &common
   networks:
     - signoz-net
@@ -9,7 +8,7 @@ x-common: &common
       max-file: "3"
 x-clickhouse-defaults: &clickhouse-defaults
   !!merge <<: *common
-  image: clickhouse/clickhouse-server:${CLICKHOUSE_TAG:-25.5.6}
+  image: clickhouse/clickhouse-server:${CLICKHOUSE_TAG:-26.11.21.36}
   tty: true
   labels:
     signoz.io/scrape: "true"
@@ -18,7 +17,7 @@ x-clickhouse-defaults: &clickhouse-defaults
   depends_on:
     init-clickhouse:
       condition: service_completed_successfully
-    zookeeper-1:
+    keeper:
       condition: service_healthy
   healthcheck:
     test:
@@ -37,21 +36,6 @@ x-clickhouse-defaults: &clickhouse-defaults
       hard: 262144
   environment:
     - CLICKHOUSE_SKIP_USER_SETUP=1
-x-zookeeper-defaults: &zookeeper-defaults
-  !!merge <<: *common
-  image: signoz/zookeeper:${ZOOKEEPER_TAG:-3.7.1}
-  user: root
-  labels:
-    signoz.io/scrape: "true"
-    signoz.io/port: "9141"
-    signoz.io/path: "/metrics"
-  healthcheck:
-    test:
-      - CMD-SHELL
-      - curl -s -m 2 http://localhost:8080/commands/ruok | grep error | grep null
-    interval: 30s
-    timeout: 5s
-    retries: 3
 x-db-depend: &db-depend
   !!merge <<: *common
   depends_on:
@@ -60,7 +44,10 @@ x-db-depend: &db-depend
 services:
   init-clickhouse:
     !!merge <<: *common
-    image: clickhouse/clickhouse-server:${CLICKHOUSE_TAG:-25.5.6}
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpu_shares: 256
+    image: clickhouse/clickhouse-server:${CLICKHOUSE_TAG:-26.11.21.36}
     container_name: ${INSTANCE}-init-clickhouse
     command:
       - bash
@@ -77,23 +64,30 @@ services:
     restart: on-failure
     volumes:
       - ./common/clickhouse/user_scripts:/var/lib/clickhouse/user_scripts/
-  zookeeper-1:
-    !!merge <<: *zookeeper-defaults
-    container_name: ${INSTANCE}-zookeeper-1
-    # ports:
-    #   - "2181:2181"
-    #   - "2888:2888"
-    #   - "3888:3888"
+  keeper:
+    !!merge <<: *common
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpu_shares: 256
+    image: clickhouse/clickhouse-keeper:${KEEPER_TAG:-26.11.21.36}
+    container_name: ${INSTANCE}-keeper
+    entrypoint:
+      - /usr/bin/clickhouse-keeper
+      - --config-file=/etc/clickhouse-keeper/keeper.yaml
     volumes:
-      - ./data/zookeeper:/bitnami/zookeeper
-    environment:
-      - ZOO_SERVER_ID=1
-      - ALLOW_ANONYMOUS_LOGIN=yes
-      - ZOO_AUTOPURGE_INTERVAL=1
-      - ZOO_ENABLE_PROMETHEUS_METRICS=yes
-      - ZOO_PROMETHEUS_METRICS_PORT_NUMBER=9141
+      - ./data/keeper:/var/lib/clickhouse-keeper
+      - ./common/keeper/keeper.yaml:/etc/clickhouse-keeper/keeper.yaml:ro
+    healthcheck:
+      test: [CMD, clickhouse-keeper-client, -h, localhost, -p, "9181", -q, ls]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
   clickhouse:
     !!merge <<: *clickhouse-defaults
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpu_shares: 2048
     container_name: ${INSTANCE}-clickhouse
     # ports:
     #   - "9000:9000"
@@ -105,21 +99,37 @@ services:
       - ./common/clickhouse/custom-function.xml:/etc/clickhouse-server/custom-function.xml
       - ./common/clickhouse/user_scripts:/var/lib/clickhouse/user_scripts/
       - ./common/clickhouse/cluster.xml:/etc/clickhouse-server/config.d/cluster.xml
+      - ./common/clickhouse/resources.xml:/etc/clickhouse-server/config.d/resources.xml:ro
       - ./data/clickhouse:/var/lib/clickhouse/
       # - ./common/clickhouse/storage.xml:/etc/clickhouse-server/config.d/storage.xml
   signoz:
     !!merge <<: *db-depend
-    image: signoz/signoz:${VERSION:-v0.128.0}
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpu_shares: 512
+    image: signoz/signoz:${VERSION:-v0.155.0}
     container_name: ${INSTANCE}
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      signoz-telemetrystore-migrator:
+        condition: service_completed_successfully
     ports:
       - "${SIGNOZ_PORT:-8080}:8080"
     volumes:
       - ./data/signoz:/var/lib/signoz/
     environment:
+      - GOMEMLIMIT=768MiB
+      - GOMAXPROCS=2
+      - SIGNOZ_METRICSEXPLORER_TELEMETRYSTORE_THREADS=2
+      - METRICS_EXPLORER_CLICKHOUSE_THREADS=2
       - SIGNOZ_ALERTMANAGER_PROVIDER=signoz
       - SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN=tcp://clickhouse:9000
       - SIGNOZ_SQLSTORE_SQLITE_PATH=/var/lib/signoz/signoz.db
-      - SIGNOZ_TOKENIZER_JWT_SECRET=${JWT_SECRET:-secret}
+      - SIGNOZ_SQLSTORE_PROVIDER=sqlite
+      - SIGNOZ_PROMETHEUS_ACTIVE__QUERY__TRACKER_PATH=/var/lib/signoz/active-queries
+      - SIGNOZ_TOKENIZER_PROVIDER=jwt
+      - SIGNOZ_TOKENIZER_JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in the instance .env file}
     healthcheck:
       test:
         - CMD
@@ -132,8 +142,16 @@ services:
       retries: 3
   otel-collector:
     !!merge <<: *db-depend
-    image: signoz/signoz-otel-collector:${OTELCOL_TAG:-v0.144.5}
+    mem_limit: 1280m
+    memswap_limit: 1280m
+    cpu_shares: 1024
+    image: signoz/signoz-otel-collector:${OTELCOL_TAG:-v0.166.0}
     container_name: ${INSTANCE}-otel-collector
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      signoz-telemetrystore-migrator:
+        condition: service_completed_successfully
     entrypoint:
       - /bin/sh
     command:
@@ -145,6 +163,8 @@ services:
       - ./otel-collector-config.yaml:/etc/otel-collector-config.yaml
       - ./common/signoz/otel-collector-opamp-config.yaml:/etc/manager-config.yaml
     environment:
+      - GOMEMLIMIT=800MiB
+      - GOMAXPROCS=2
       - OTEL_RESOURCE_ATTRIBUTES=host.name=${INSTANCE}-host,os.type=linux
       - LOW_CARDINAL_EXCEPTION_GROUPING=false
       - SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN=tcp://clickhouse:9000
@@ -157,9 +177,14 @@ services:
       - "${OTLP_HTTP_PORT:-4318}:4318" # OTLP HTTP receiver
   signoz-telemetrystore-migrator:
     !!merge <<: *db-depend
-    image: signoz/signoz-otel-collector:${OTELCOL_TAG:-v0.144.5}
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpu_shares: 512
+    image: signoz/signoz-otel-collector:${OTELCOL_TAG:-v0.166.0}
     container_name: ${INSTANCE}-telemetrystore-migrator
     environment:
+      - GOMEMLIMIT=768MiB
+      - GOMAXPROCS=2
       - SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN=tcp://clickhouse:9000
       - SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_CLUSTER=cluster
       - SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_REPLICATION=true
@@ -169,6 +194,7 @@ services:
     command:
       - -c
       - |
+        /signoz-otel-collector migrate ready &&
         /signoz-otel-collector migrate bootstrap &&
         /signoz-otel-collector migrate sync up &&
         /signoz-otel-collector migrate async up

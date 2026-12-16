@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<clickhouse>
+    <!-- Single-instance 4-core / 8-GiB host. Leave 1 GiB inside the
+         4-GiB container for allocations outside the server memory tracker. -->
+    <max_server_memory_usage>3221225472</max_server_memory_usage>
+    <max_concurrent_queries>32</max_concurrent_queries>
+    <!-- Allow room for dashboard fan-out and distributed subqueries. -->
+    <max_concurrent_select_queries>8</max_concurrent_select_queries>
+    <mark_cache_size>268435456</mark_cache_size>
+    <uncompressed_cache_size>67108864</uncompressed_cache_size>
+    <compiled_expression_cache_size>16777216</compiled_expression_cache_size>
+
+    <!-- Background work shares the host's CPUs with ingestion and queries. -->
+    <background_pool_size>4</background_pool_size>
+    <!-- Keep four worker threads while allowing default table-setting
+         validation (mutation threshold 20) during schema creation. -->
+    <background_merges_mutations_concurrency_ratio>8</background_merges_mutations_concurrency_ratio>
+    <background_schedule_pool_size>16</background_schedule_pool_size>
+    <background_fetches_pool_size>4</background_fetches_pool_size>
+    <background_move_pool_size>2</background_move_pool_size>
+    <background_distributed_schedule_pool_size>4</background_distributed_schedule_pool_size>
+    <background_message_broker_schedule_pool_size>4</background_message_broker_schedule_pool_size>
+    <merges_mutations_memory_usage_soft_limit>805306368</merges_mutations_memory_usage_soft_limit>
+    <merge_tree>
+        <!-- These thresholds must fit pool_size * concurrency_ratio (32). -->
+        <number_of_free_entries_in_pool_to_execute_mutation>2</number_of_free_entries_in_pool_to_execute_mutation>
+        <number_of_free_entries_in_pool_to_lower_max_size_of_merge>4</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>4</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+    </merge_tree>
+</clickhouse>
