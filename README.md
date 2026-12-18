@@ -23,6 +23,7 @@ signoz-docker/
 │   │   ├── config.xml                      # ClickHouse 主配置
 │   │   ├── users.xml                       # ClickHouse 用户和单查询资源配置
 │   │   ├── resources.xml                   # 4C8G 单实例服务器资源配置
+│   │   ├── system-logs.xml                 # ClickHouse 系统日志保留配置
 │   │   ├── custom-function.xml             # ClickHouse 自定义函数
 │   │   ├── cluster.xml                     # ClickHouse 集群配置
 │   │   └── user_scripts/                   # ClickHouse UDF 脚本目录
@@ -61,8 +62,7 @@ signoz-docker/
 | 端口 | 协议 | 用途 |
 |------|------|------|
 | 8080 | HTTP | SigNoz Web UI |
-| 4317 | gRPC | OTLP gRPC Receiver（接收 Traces/Metrics/Logs） |
-| 4318 | HTTP | OTLP HTTP Receiver（接收 Traces/Metrics/Logs） |
+| 4317 | gRPC | OTLP gRPC Receiver（接收 Traces/Metrics/Logs，需 Bearer Token） |
 
 ## 快速开始
 
@@ -74,7 +74,8 @@ scp -r signoz-docker/ user@server:/opt/signoz-docker/
 cp -r /opt/signoz-docker /opt/instance-a
 cp /opt/instance-a/.env.instance-a /opt/instance-a/.env
 
-# 3. 在 .env 中设置随机 JWT_SECRET，然后启动
+# 3. 在 .env 中分别设置随机 JWT_SECRET 和 OTLP_AUTH_TOKEN，然后启动
+# 每个密钥独立生成，可使用 openssl rand -hex 32
 cd /opt/instance-a && docker compose up -d
 
 # 4. 访问 Web UI 并创建首个账号和组织
@@ -91,7 +92,7 @@ cd /opt/instance-a && docker compose up -d
 | `INSTANCE` | 实例标识，用于容器名/卷名/网络名前缀 | - |
 | `SIGNOZ_PORT` | SigNoz Web UI 端口 | `8080` |
 | `OTLP_GRPC_PORT` | OTLP gRPC 接收端口 | `4317` |
-| `OTLP_HTTP_PORT` | OTLP HTTP 接收端口 | `4318` |
+| `OTLP_AUTH_TOKEN` | OTLP gRPC 上报认证密钥，必须独立于 JWT_SECRET，客户端使用同一值 | 无，缺失或为空时拒绝启动 |
 | `JWT_SECRET` | JWT 签名密钥，必须在 `.env` 中设置并使用随机强密钥 | 无，缺失时拒绝启动 |
 | `VERSION` | SigNoz 镜像版本 | `v0.155.0` |
 | `OTELCOL_TAG` | OTel Collector 镜像版本 | `v0.166.0` |
@@ -128,6 +129,30 @@ cd /opt/instance-a && docker compose up -d
 磁盘必须为外部聚合、排序、后台合并和保留期清理留出空间。缩小缓存和后台并发可能增加磁盘访问、查询延迟或合并积压，部署后需要观察。
 
 CPU 使用相对权重分配，ClickHouse、Collector、SigNoz、Keeper 的 `cpu_shares` 分别为 2048、1024、512、256。它们在 CPU 竞争时发挥作用，无竞争时服务可利用空闲 CPU。SigNoz 和 Collector 的 Go 并行执行上限为 2，ClickHouse 默认查询线程数不限制整个进程只能使用 2 核。
+
+### ClickHouse 系统日志保留
+
+`common/clickhouse/system-logs.xml` 通过 `config.d` 覆盖主配置，为已启用的 ClickHouse 系统日志设置 TTL。
+
+| 系统日志表 | 保留时间 |
+| --- | --- |
+| `query_log`、`trace_log`、`query_thread_log`、`query_views_log` | 7 天 |
+| `part_log`、`metric_log`、`asynchronous_metric_log` | 7 天 |
+| `opentelemetry_span_log`、`processors_profile_log` | 7 天 |
+| `crash_log` | 30 天 |
+
+TTL 使用日期字段计算，按日历日过期，后台合并异步清理，无法保证到期立即释放空间，也不是磁盘容量硬上限。`opentelemetry_span_log` 的 TTL 写在自定义 engine 表达式中。业务 Logs、Traces、Metrics 的保留期继续由 SigNoz 单独管理。本次保持系统指标采集频率、日志级别、文件日志轮转及查询 profiling 设置不变。
+
+更新现有部署时，重新创建 ClickHouse 容器以加载新增挂载，再检查实际表结构。已有表及升级后留下的 `query_log_0` 等历史表需要单独核实，不能仅凭配置文件认定已有数据已受 TTL 管理。对历史数据执行 TTL 修改或清理前，确认备份与保留要求。本配置不包含历史数据清理脚本。
+
+```bash
+# 仅针对现有实例更新 ClickHouse 容器，会造成短暂数据库不可用
+docker compose up -d --no-deps --force-recreate clickhouse
+
+# 检查当前及历史系统日志表的建表语句和 TTL
+docker compose exec clickhouse clickhouse-client --query \
+  "SELECT name, create_table_query FROM system.tables WHERE database = 'system' AND position(name, '_log') > 0 ORDER BY name FORMAT Vertical"
+```
 
 ### Collector 内存保护
 
@@ -189,7 +214,7 @@ COMPOSE_PROJECT_NAME=signoz-c
 INSTANCE=signoz-c
 SIGNOZ_PORT=8082
 OTLP_GRPC_PORT=4337
-OTLP_HTTP_PORT=4338
+OTLP_AUTH_TOKEN=<填写独立生成的随机上报密钥>
 JWT_SECRET=<填写随机强密钥>
 VERSION=v0.155.0
 OTELCOL_TAG=v0.166.0
@@ -219,28 +244,51 @@ docker compose pull && docker compose up -d
 
 ## 向 SigNoz 发送数据
 
-应用程序通过 OpenTelemetry SDK 将遥测数据发送到 OTel Collector：
+OTLP 仅启用 gRPC，HTTP receiver 和 4318 端口映射均已移除。Traces、Metrics 和 Logs 共用 gRPC 入口，每次上报均校验 Bearer Token。
+
+### 服务端认证密钥
+
+在部署实例的 `.env` 中设置 `OTLP_AUTH_TOKEN`。两份 `.env.instance-*` 示例故意留空，部署前使用 `openssl rand -hex 32` 生成并填入独立密钥，避免复用 `JWT_SECRET`。Compose 在变量缺失或为空时拒绝运行，不提供默认密钥。真实密钥及包含真实密钥的 `.env` 文件不得提交到 Git。
+
+### 应用端配置
+
+以下为支持 OpenTelemetry 标准环境变量的 SDK 配置。将地址替换为内网地址，将密钥替换为服务端相同的 `OTLP_AUTH_TOKEN`，并通过应用的密钥管理或部署环境注入。
 
 ```bash
-# gRPC 端点
-OTEL_EXPORTER_OTLP_ENDPOINT=http://<server-ip>:4317
-
-# HTTP 端点
-OTEL_EXPORTER_OTLP_ENDPOINT=http://<server-ip>:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://<collector-private-ip>:4317
+export OTEL_EXPORTER_OTLP_INSECURE=true
+# OTLP_AUTH_TOKEN must already be injected into the application's environment.
+# Percent-encode the space between Bearer and the token for SDK header parsing.
+export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20${OTLP_AUTH_TOKEN:?Set OTLP_AUTH_TOKEN}"
 ```
 
-替换为对应实例的端口即可。
+若 SDK 使用代码配置 gRPC metadata，直接设置 `authorization` 为 `Bearer <真实密钥>`，此时空格保持原样。若已设置 `OTEL_EXPORTER_OTLP_TRACES_*`、`OTEL_EXPORTER_OTLP_METRICS_*`、`OTEL_EXPORTER_OTLP_LOGS_*` 或代码中的单信号端点、协议、headers 配置，需同步检查，避免覆盖公共配置。不同 SDK 对环境变量的支持存在差异，接入时应确认三类信号均上报成功。
+
+### 内网访问与更新
+
+当前按可信内网部署，gRPC 未启用 TLS，Token 和遥测数据在网络上传输时未加密。端口映射默认仍监听所有宿主机接口，应通过云安全组或适用于 Docker 端口发布的防火墙规则限制 4317 仅供业务内网访问，实例 B 对应 4327。跨公网或不可信网络接入前必须增加 TLS 或使用受保护隧道。
+
+启用认证前先准备客户端的 Token 配置，安排客户端与 Collector 的同步切换。未携带 Token 或 Token 错误的上报都会被拒绝，升级及轮换密钥时可能短暂中断上报，需确认客户端重试及队列配置。
+
+```bash
+# Run from the deployed instance directory after setting .env and client credentials.
+# Recreating the collector briefly interrupts ingestion.
+docker compose up -d --no-deps --force-recreate otel-collector
+```
+
+本配置使用单个共享 Token。轮换时更新服务端 `.env`、客户端密钥，并重新创建 Collector 容器。认证方式参考 [Bearer Token 扩展文档](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/extension/bearertokenauthextension/README.md)。
 
 ## 项目对接兼容性
 
 ### 应用遥测上报
 
-OTLP 协议和容器内端口保持不变。宿主机端口继续由实例 `.env` 控制，实例 A 使用 4317/4318，实例 B 使用 4327/4328。
+OTLP gRPC 的数据协议及容器内端口 4317 保持不变。宿主机端口继续由实例 `.env` 控制，实例 A 使用 4317，实例 B 使用 4327。
 
-- gRPC 接收 Traces、Metrics 和 Logs，默认端口 4317。
-- HTTP 接收路径仍为 `/v1/traces`、`/v1/metrics` 和 `/v1/logs`，默认端口 4318。
-- 仅通过 OpenTelemetry SDK 上报的项目，在地址和端口不变时通常无需修改代码。
-- Web UI 端口、反向代理入口和 OpAMP 内部地址保持原有配置。
+- gRPC 接收 Traces、Metrics 和 Logs，三类信号均要求 Bearer Token。
+- OTLP HTTP 已关闭，原先使用 4318/4328 或 `/v1/traces`、`/v1/metrics`、`/v1/logs` 的客户端必须改用 gRPC。
+- 原有 gRPC 客户端需要新增认证 metadata 或 headers 配置，缺少 Token 时上报会被拒绝。支持对应环境变量的 SDK 可通过部署配置完成调整。
+- Web UI 端口、管理和查询 REST API 的访问方式、反向代理入口及 OpAMP 内部地址不受本次 OTLP 修改影响。
 
 ### 管理和查询 REST API
 

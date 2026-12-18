@@ -1,0 +1,42 @@
+<?xml version="1.0"?>
+<clickhouse>
+    <!-- Keep internal diagnostic logs for seven days. Application telemetry
+         retention is managed separately by SigNoz. -->
+    <query_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </query_log>
+    <trace_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </trace_log>
+    <query_thread_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </query_thread_log>
+    <query_views_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </query_views_log>
+    <part_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </part_log>
+    <metric_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </metric_log>
+    <asynchronous_metric_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </asynchronous_metric_log>
+    <!-- A custom engine must include its TTL in the engine expression. -->
+    <opentelemetry_span_log>
+        <engine replace="replace">
+            ENGINE = MergeTree
+            PARTITION BY toYYYYMM(finish_date)
+            ORDER BY (finish_date, finish_time_us, trace_id)
+            TTL finish_date + INTERVAL 7 DAY DELETE
+        </engine>
+    </opentelemetry_span_log>
+    <processors_profile_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </processors_profile_log>
+    <!-- Retain crash diagnostics longer for incident investigation. -->
+    <crash_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </crash_log>
+</clickhouse>

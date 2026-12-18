@@ -10,8 +10,8 @@ receivers:
     protocols:
       grpc:
         endpoint: 0.0.0.0:4317
-      http:
-        endpoint: 0.0.0.0:4318
+        auth:
+          authenticator: bearertokenauth/ingest
   prometheus:
     config:
       global:
@@ -84,6 +84,8 @@ processors:
       - name: host.type
       - name: container.name
 extensions:
+  bearertokenauth/ingest:
+    token: ${env:OTLP_AUTH_TOKEN}
   signoz_health_check:
     endpoint: 0.0.0.0:13133
   pprof:
@@ -123,6 +125,7 @@ service:
     logs:
       encoding: json
   extensions:
+    - bearertokenauth/ingest
     - signoz_health_check
     - pprof
   pipelines:
